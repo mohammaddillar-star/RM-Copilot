@@ -8,7 +8,7 @@ const envAllowed=new Set(ALLOWED_NUMBERS.split(",").map(x=>x.replace(/\D/g,"")).
 let allowed=new Set(envAllowed);
 const direct=id=>typeof id==="string"&&/^\d+@(c\.us|lid)$/.test(id);
 const permitPhone=id=>direct(id)&&id.endsWith("@c.us")&&(ALLOW_ALL_DIRECT==="true"||allowed.has(id.split("@")[0]));
-const counters={received:0,outgoing:0,filtered:0,lastEvent:"",version:"4.0"};
+const counters={received:0,outgoing:0,filtered:0,lastEvent:"",version:"5.0"};
 const identityCache=new Map();
 async function identity(id){
  if(!direct(id))return null;
@@ -30,24 +30,80 @@ function messageData(m){
 }
 const noteEvent=kind=>{counters[kind]++;counters.lastEvent=new Date().toISOString();};
 async function api(data){const r=await fetch(endpoint,{method:data?"POST":"GET",headers:{...(SITES_SERVICE_TOKEN?{"OAI-Sites-Authorization":"Bearer "+SITES_SERVICE_TOKEN}:{}),"X-RM-Bridge-Key":BRIDGE_KEY,"Content-Type":"application/json"},body:data?JSON.stringify(data):undefined,signal:AbortSignal.timeout(20000)});if(!r.ok)throw Error("Site HTTP "+r.status);return r.json();}
-const client=new Client({authStrategy:new LocalAuth({dataPath:process.env.SESSION_PATH||"/data/session"}),puppeteer:{headless:true,executablePath:CHROMIUM_PATH,args:["--no-sandbox","--disable-setuid-sandbox","--disable-dev-shm-usage"]}});
+const client=new Client({authStrategy:new LocalAuth({dataPath:process.env.SESSION_PATH||"/data/session"}),puppeteer:{headless:true,protocolTimeout:300000,executablePath:CHROMIUM_PATH,args:["--no-sandbox","--disable-setuid-sandbox","--disable-dev-shm-usage"]}});
 let ready=false,status="starting",qr="",account="",working=false;
 let paired=false;
 const heartbeat=async()=>{try{await api({action:"bridge",status,qr,account,ai:!!AI_API_KEY,diagnostics:{...counters,allDirect:ALLOW_ALL_DIRECT==="true",allowedCount:allowed.size}});paired=status==="ready";return true}catch(e){paired=false;console.error("Heartbeat:",e.message);return false}};
 async function ingest(payload){for(let attempt=0;;attempt++){try{return await api(payload)}catch(e){if(attempt>=2||/HTTP (400|401|403|404)/.test(e.message))throw e;await new Promise(r=>setTimeout(r,500*(attempt+1)))}}}
 async function blastApi(data){const r=await fetch(new URL("/api/blast",base),{method:"POST",headers:{...(SITES_SERVICE_TOKEN?{"OAI-Sites-Authorization":"Bearer "+SITES_SERVICE_TOKEN}:{}),"X-RM-Bridge-Key":BRIDGE_KEY,"Content-Type":"application/json"},body:JSON.stringify(data),signal:AbortSignal.timeout(20000)});if(!r.ok)throw Error("Blast HTTP "+r.status);return r.json();}
+let pendingBlastResult=null;
+const bridgeHeaders=()=>({... (SITES_SERVICE_TOKEN?{"OAI-Sites-Authorization":"Bearer "+SITES_SERVICE_TOKEN}:{}),"X-RM-Bridge-Key":BRIDGE_KEY});
+async function flushBlastResult(){
+ if(!pendingBlastResult)return true;
+ try{const r=await blastApi(pendingBlastResult);if(!r.ok)console.warn("Blast result already closed or claim expired");pendingBlastResult=null;return true}catch(e){console.error("Blast result pending:",e.message);return false}
+}
 async function blastPoll(){
- const {job}=await blastApi({action:"claim"});if(!job)return;
- let sent=false,error="",parts=0;
+ if(!await flushBlastResult())return;
+ const {job}=await blastApi({action:"claim",protocol:5});if(!job)return;
+ let sent=false,error="",kind="pre_send",parts=0,attempted=false;
+ const claimToken=job.claimToken;
+ const touch=async()=>blastApi({action:"touch",id:job.id,claimToken,parts});
+ const timer=setInterval(()=>{touch().catch(e=>console.error("Blast lease:",e.message))},20000);
  try{
- if(!permitPhone(job.phone+"@c.us"))throw Error("Nomor tidak masuk daftar penerima yang diizinkan pada bridge");
- const number=await client.getNumberId(job.phone);if(!number)throw Error("Nomor tidak terdaftar di WhatsApp");
- const target=number._serialized;
- if(job.message){await client.sendMessage(target,job.message);parts++}
- for(const a of job.attachments||[]){const u=new URL("/api/blast/media",base);u.searchParams.set("id",a.id);const r=await fetch(u,{headers:{...(SITES_SERVICE_TOKEN?{"OAI-Sites-Authorization":"Bearer "+SITES_SERVICE_TOKEN}:{}),"X-RM-Bridge-Key":BRIDGE_KEY},signal:AbortSignal.timeout(30000)});if(!r.ok)throw Error("Lampiran HTTP "+r.status);const buffer=Buffer.from(await r.arrayBuffer());if(buffer.length>15*1024*1024)throw Error("Lampiran melebihi batas");const media=new MessageMedia(a.mime,buffer.toString("base64"),a.filename,buffer.length);await client.sendMessage(target,media,{sendMediaAsDocument:!a.mime.startsWith("image/")&&!a.mime.startsWith("video/")});parts++}
- sent=true;
- }catch(e){error=(parts?"Pengiriman sebagian ("+parts+" bagian); periksa WhatsApp. ":"")+String(e.message||"Pengiriman gagal").slice(0,180);}
- await blastApi({action:"result",id:job.id,sent,error});
+ // Campaign-scoped permission is issued by the authenticated Site only after the RM confirms recipient consent. It never changes Inbox permissions.
+ if(job.authorized!==true||!job.consentAt||typeof claimToken!=="string"||!/^([1-9]\d{7,14})$/.test(job.phone))throw Error("Izin penerima campaign tidak valid");
+ if(job.attachmentError)throw Error("Metadata lampiran tidak lengkap; periksa kembali campaign");
+ const number=await client.getNumberId(job.phone);if(!number){kind="not_registered";throw Error("Nomor tidak terdaftar di WhatsApp")}
+ const target=number._serialized;if(!direct(target))throw Error("WhatsApp tidak mengembalikan alamat direct yang valid");
+ // Verify claim and all file availability before beginning any WhatsApp send.
+ for(const a of job.attachments||[]){const u=new URL("/api/blast/media",base);u.searchParams.set("id",a.id);const r=await fetch(u,{method:"HEAD",headers:bridgeHeaders(),signal:AbortSignal.timeout(20000)});if(!r.ok)throw Error("Lampiran tidak tersedia (HTTP "+r.status+")");}
+ const sendPart=async(content,options={})=>{
+  if(!ready||!paired)throw Error("WhatsApp tidak terhubung");
+  const lease=await touch();if(!lease.ok)throw Error("Antrean tidak lagi aktif");
+  attempted=true;
+  const m=await client.sendMessage(target,content,{sendSeen:false,waitUntilMsgSent:true,...options});
+  if(!m?.id?._serialized&&!m?.id?.$1)throw Error("WhatsApp tidak memberikan ID pesan; status belum pasti");
+  if(m.ack===-1)throw Error("WhatsApp mengembalikan status gagal");
+  parts++;attempted=false;await touch().catch(e=>console.error("Blast progress:",e.message));
+ };
+ if(job.message)await sendPart(job.message);
+ for(const a of job.attachments||[]){
+  const u=new URL("/api/blast/media",base);u.searchParams.set("id",a.id);
+  const r=await fetch(u,{headers:bridgeHeaders(),signal:AbortSignal.timeout(45000)});if(!r.ok)throw Error("Lampiran HTTP "+r.status);
+  const buffer=Buffer.from(await r.arrayBuffer());if(!buffer.length||buffer.length>15*1024*1024||buffer.length!==a.size)throw Error("Ukuran lampiran tidak sesuai");
+  const media=new MessageMedia(a.mime,buffer.toString("base64"),a.filename,buffer.length);
+  await sendPart(media,{sendMediaAsDocument:!a.mime.startsWith("image/")&&!a.mime.startsWith("video/")});
+ }
+ if(!parts)throw Error("Campaign tidak berisi pesan maupun lampiran");
+ sent=true;kind="";
+ }catch(e){
+ if(parts)kind="partial";else if(attempted)kind="uncertain";
+ error=(parts?"Pengiriman sebagian ("+parts+" bagian); periksa WhatsApp. ":attempted?"Status belum pasti; periksa WhatsApp sebelum mengulang. ":"")+String(e.message||"Pengiriman gagal").slice(0,180);
+ console.error("Blast "+kind+": "+error);
+ }finally{clearInterval(timer)}
+ pendingBlastResult={action:"result",id:job.id,claimToken,sent,error,kind,parts};await flushBlastResult();
+ console.log("Blast recipient "+(sent?"sent":"failed")+"; confirmed parts="+parts);
+}
+const mediaBusy=new Set();
+let mediaChain=Promise.resolve();
+function saveInboxMedia(message,chatId,waId){const task=mediaChain.then(()=>uploadInboxMedia(message,chatId,waId));mediaChain=task.catch(()=>{});return task}
+async function uploadInboxMedia(message,chatId,waId){
+ if(!message.hasMedia||!waId||!ready||!paired)return;
+ const key=chatId+":"+waId;if(mediaBusy.has(key))return;mediaBusy.add(key);
+ try{
+  const u=new URL("/api/workspace/media",base);u.searchParams.set("chatId",chatId);u.searchParams.set("waId",waId);
+  const check=await fetch(u,{headers:bridgeHeaders(),signal:AbortSignal.timeout(15000)});
+  if(!check.ok)throw Error("Media lookup HTTP "+check.status);
+  if((await check.json()).exists)return;
+  const knownSize=Number(message._data?.size||0);if(knownSize>15*1024*1024)return;
+  const file=await message.downloadMedia();if(!file?.data)return;
+  if(file.data.length>Math.ceil(15*1024*1024/3)*4)return;
+  const bytes=Buffer.from(file.data,"base64");if(!bytes.length||bytes.length>15*1024*1024)return;
+  const mime=file.mimetype||"application/octet-stream",ext=mime.split("/")[1]?.split(";")[0]?.replace(/[^a-z0-9]/gi,"")||"bin";
+  u.searchParams.set("filename",file.filename||"WhatsApp-"+String(waId).slice(-12)+"."+ext);
+  const r=await fetch(u,{method:"POST",headers:{...bridgeHeaders(),"Content-Type":mime,"Content-Length":String(bytes.length),"X-RM-Media-Size":String(bytes.length)},body:bytes,signal:AbortSignal.timeout(60000)});
+  if(!r.ok)throw Error("Media upload HTTP "+r.status);
+ }catch(e){console.error("Inbox media:",e.message)}finally{mediaBusy.delete(key)}
 }
 let syncing=false;
 async function syncHistory(request){
@@ -63,11 +119,17 @@ async function syncHistory(request){
   const raw=c.id?._serialized||c.id?.$1;if(!direct(raw))continue;
   const match=await identity(raw);if(!match)continue;
   try{
-   const rows=await c.fetchMessages({limit:Infinity});
-   let chunk=[],first=true;
-   const flush=async()=>{const response=await ingest({action:"sync_chunk",id:request.id,first,chat:{id:match.id,aliases:match.aliases,name:c.name||match.id,messages:chunk}});if(response.ignored)throw Error("Sync request expired");processed+=chunk.length;first=false;chunk=[]};
-   for(const row of rows){const m=messageData(row);if(m)chunk.push(m);if(chunk.length>=40)await flush()}
-   if(chunk.length||first)await flush();threads++;
+   let first=true;const seen=new Set();
+   const uploadRows=async rows=>{
+    let chunk=[],rawMessages=[];
+    const flush=async()=>{const response=await ingest({action:"sync_chunk",id:request.id,first,chat:{id:match.id,aliases:match.aliases,name:c.name||match.id,messages:chunk}});if(response.ignored)throw Error("Sync request expired");processed+=chunk.length;first=false;
+     for(const [raw,m] of rawMessages)if(raw.hasMedia)await saveInboxMedia(raw,match.id,m.id);
+     chunk=[];rawMessages=[];};
+    for(const row of rows){const m=messageData(row);if(m&&!seen.has(m.id)){seen.add(m.id);chunk.push(m);rawMessages.push([row,m])}if(chunk.length>=40||row.hasMedia&&chunk.length)await flush()}
+    if(chunk.length||first)await flush();
+   };
+   let limit=100;for(;;){const rows=await c.fetchMessages({limit});const before=seen.size;await uploadRows(rows);if(rows.length<limit||seen.size===before)break;limit=Math.ceil(limit*2.5);}
+   threads++;
   }catch(e){failed++;console.error("History read/upload:",e.message)}
  }
  await api({action:"sync_finish",id:request.id,threads,processed,failed});
@@ -76,7 +138,7 @@ async function syncHistory(request){
 }
 client.on("qr",async value=>{try{qr=await QRCode.toDataURL(value,{width:260,margin:3});status="qr";await heartbeat()}catch(e){console.error("QR:",e.message)}});
 let initialSyncNeeded=true;
-client.on("ready",async()=>{ready=true;status="ready";qr="";account=client.info?.wid?.user||"";initialSyncNeeded=true;await heartbeat();console.log("WhatsApp ready");});
+client.on("ready",async()=>{ready=true;status="ready";qr="";account=client.info?.wid?.user||"";initialSyncNeeded=true;await heartbeat();console.log("WhatsApp ready; Bridge v5");});
 client.on("auth_failure",async()=>{ready=false;status="auth_failure";qr="";await heartbeat();process.exit(1)});
 client.on("disconnected",async()=>{ready=false;status="disconnected";qr="";await heartbeat();process.exit(1)});
 const queue=new Map();
@@ -87,6 +149,7 @@ async function respond(message){
  let name=match.id;try{name=(await message.getContact()).pushname||match.id}catch{}
  const result=await ingest({action:"incoming",chatId:match.id,aliases:match.aliases,name,...payload});
  if(!result.duplicate)noteEvent("received");
+ if(message.hasMedia)void saveInboxMedia(message,result.chat?.id||match.id,payload.id);
  const id=result.chat?.id||match.id;
  if(result.duplicate||!AI_API_KEY||result.mode==="off"||message.type!=="chat")return;
  try{
@@ -107,7 +170,7 @@ client.on("message",message=>{
 client.on("message_create",message=>{if(!message.fromMe||!ready||!paired)return;
  (async()=>{const payload=messageData(message);if(!payload)return;const match=await identity(message.to);if(!match){noteEvent("filtered");return;}
  let name=match.id;try{name=(await message.getChat()).name||match.id}catch{}
- const result=await ingest({action:"outgoing",chatId:match.id,aliases:match.aliases,name,...payload});if(!result.duplicate)noteEvent("outgoing");
+ const result=await ingest({action:"outgoing",chatId:match.id,aliases:match.aliases,name,...payload});if(!result.duplicate)noteEvent("outgoing");if(message.hasMedia)void saveInboxMedia(message,result.chat?.id||match.id,payload.id);
  })().catch(e=>console.error("Outgoing sync:",e.message));
 });
 async function poll(){if(!ready||!paired||working)return;working=true;try{
