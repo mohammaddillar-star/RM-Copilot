@@ -1,0 +1,1 @@
+{"name":"rm-copilot-cloud-bridge","version":"1.0.0","private":true,"type":"commonjs","scripts":{"start":"node index.cjs"},"engines":{"node":">=20"},"dependencies":{"whatsapp-web.js":"^1.34.0","qrcode":"^1.5.4"}}

@@ -1,0 +1,10 @@
+services:
+  rm-bridge:
+    build: .
+    env_file: .env
+    restart: unless-stopped
+    volumes:
+      - session:/data/session
+    shm_size: 512mb
+volumes:
+  session:
