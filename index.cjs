@@ -9,7 +9,7 @@ let allowed=new Set(envAllowed),inboxAllDirect=ALLOW_ALL_DIRECT==="true";
 const deadline=(promise,ms,label)=>{let timer;return Promise.race([promise,new Promise((_,reject)=>{timer=setTimeout(()=>reject(Error(label+" timed out")),ms)})]).finally(()=>clearTimeout(timer))};
 const direct=id=>typeof id==="string"&&/^\d+@(c\.us|lid)$/.test(id);
 const permitPhone=id=>direct(id)&&id.endsWith("@c.us")&&(inboxAllDirect||allowed.has(id.split("@")[0]));
-const counters={received:0,outgoing:0,filtered:0,lastEvent:"",version:"6.0"};
+const counters={received:0,outgoing:0,filtered:0,lastEvent:"",version:"7.0"};
 const identityCache=new Map();
 const merchantMatch=match=>!!match&&[match.id,...(match.aliases||[])].some(id=>id.endsWith("@c.us")&&allowed.has(id.split("@")[0]));
 async function identity(id){
@@ -128,15 +128,47 @@ async function pumpHistoryMedia(){
  if(mediaPumping)return;mediaPumping=true;
  try{while(historyMedia.size&&ready&&paired){const [key,item]=historyMedia.entries().next().value;historyMedia.delete(key);try{const m=item.raw||await deadline(client.getMessageById(item.waId),20000,"Media message lookup");if(m)await saveInboxMedia(m,item.chatId,item.waId)}catch(e){console.error("History media:",e.message)}}}finally{mediaPumping=false}
 }
+const profileQueue=new Map();let profilePumping=false;
+function queueProfile(raw,match){if(typeof client.getProfilePicUrl==="function"&&direct(raw)&&match)profileQueue.set(raw,match);}
+async function pumpProfiles(){
+ if(profilePumping||!ready||!paired||!profileQueue.size)return;profilePumping=true;
+ try{
+ const [raw,match]=profileQueue.entries().next().value;profileQueue.delete(raw);
+ if(!await identity(raw))return; // respect current inbox scope
+ const url=new URL("/api/workspace/profile",base);url.searchParams.set("chatId",match.id);
+ const check=await fetch(url,{headers:bridgeHeaders(),signal:AbortSignal.timeout(10000)});if(!check.ok)return;
+ const prior=await check.json();if(Date.now()-Date.parse(prior.checkedAt)<86400000)return;
+ let contact=null,phone=match.aliases.find(a=>a.endsWith("@c.us"))?.split("@")[0]||"",name="";
+ try{contact=await deadline(client.getContactById(raw),8000,"Profile contact");name=String(contact?.name||contact?.pushname||contact?.shortName||"").slice(0,120)}catch{}
+ if(!phone&&raw.endsWith("@lid"))try{const mapped=(await deadline(client.getContactLidAndPhone([raw]),8000,"Profile phone"))?.[0];if(typeof mapped?.pn==="string"&&/^\d+@c\.us$/.test(mapped.pn))phone=mapped.pn.split("@")[0]}catch{}
+ let avatar="unchanged",bytes=null,mime="";
+ try{
+  const photo=await deadline(client.getProfilePicUrl(raw),12000,"Profile picture");
+  if(!photo)avatar="missing";
+  else {
+   const source=new URL(photo);if(source.protocol!=="https:"||!/(^|\.)whatsapp\.(net|com)$/.test(source.hostname))throw Error("Unexpected profile image host");
+   const response=await fetch(source,{redirect:"error",signal:AbortSignal.timeout(12000)});
+   mime=(response.headers.get("content-type")||"").split(";")[0].toLowerCase();
+   if(!response.ok||!/^image\/(jpeg|png|webp|gif)$/.test(mime)||Number(response.headers.get("content-length"))>2097152)throw Error("Invalid profile image");
+   const reader=response.body.getReader(),parts=[];let size=0;
+   while(true){const {done,value}=await reader.read();if(done)break;size+=value.byteLength;if(size>2097152){await reader.cancel();throw Error("Profile picture too large")}parts.push(Buffer.from(value))}
+   if(size){bytes=Buffer.concat(parts);avatar="present"}
+  }
+ }catch(e){console.log("Profile picture temporarily unavailable")}
+ if(!ready||!paired||!await identity(raw))return;
+ const headers={...bridgeHeaders(),"X-RM-Name":encodeURIComponent(name),"X-RM-Phone":phone,"X-RM-Avatar":avatar,...(bytes?{"Content-Type":mime,"X-RM-Media-Size":String(bytes.length)}:{})};
+ const r=await fetch(url,{method:"POST",headers,body:bytes||undefined,signal:AbortSignal.timeout(15000)});if(!r.ok)console.warn("Profile sync HTTP "+r.status);
+ }catch(e){console.warn("Profile sync:",e.message)}finally{profilePumping=false}
+}
 let syncing=false;
 async function syncHistory(request){
  if(!request||request.state!=="pending"||syncing)return;syncing=true;
- let threads=0,processed=0,failed=0;
- const progress=async phase=>{const r=await ingest({action:"sync_progress",id:request.id,phase});if(r.ignored)throw Error("Sync request expired")};
+ let threads=0,processed=0,failed=0,checked=0,lastProgress=0;
+ const progress=async (phase,phaseCode,extra={})=>{const r=await ingest({action:"sync_progress",id:request.id,phase,phaseCode,...extra});lastProgress=Date.now();if(r.ignored)throw Error("Sync request expired")};
  const expired=e=>String(e.message).includes("Sync request expired")||!ready||!paired;
  try{
  console.log("History sync starting; scope="+(inboxAllDirect?"all direct":"approved only"));
- await progress("Memuat daftar chat WhatsApp");
+ await progress("Memuat daftar chat WhatsApp","catalog",{reset:true,completedChats:0});
  const [,chats]=await Promise.all([mapMerchantAliases(),deadline(client.getChats(),90000,"WhatsApp chat list")]);
  if(!Array.isArray(chats))throw Error("Daftar chat tidak tersedia");
  const entries=[];for(const c of chats){
@@ -145,9 +177,11 @@ async function syncHistory(request){
   entries.push({c,match,merchant:merchantMatch(match),first:true,seen:new Set(),cachedCount:0,failure:false,limit:50,done:false});
  }
  console.log("History catalog: "+entries.length+" authorized direct chats");
+ await progress("Daftar chat","catalog",{totalChats:entries.length,completedChats:0});
  for(let i=0;i<entries.length;i+=20){
   const batch=entries.slice(i,i+20).map(({c,match,merchant})=>({id:match.id,aliases:match.aliases,name:c.name||match.id,merchant,unread:Number(c.unreadCount)>0,time:Number.isFinite(c.timestamp)&&c.timestamp>0?new Date(c.timestamp*1000).toISOString():undefined,lastMessage:c.lastMessage?messageData(c.lastMessage):null}));
   const r=await ingest({action:"sync_catalog",id:request.id,chats:batch});if(r.ignored)throw Error("Sync request expired");
+  for(const e of entries.slice(i,i+20)){queueProfile(e.c.id?._serialized||e.c.id?.$1,e.match);if(e.c.lastMessage?.hasMedia){const m=messageData(e.c.lastMessage);if(m)queueHistoryMedia(e.c.lastMessage,e.match.id,m.id)}}
  }
  console.log("History catalog persisted: "+entries.length);
  const uploadRows=async(entry,rows)=>{
@@ -158,22 +192,24 @@ async function syncHistory(request){
   if(chunk.length||entry.first)await flush();
  };
  // First pass returns the already-loaded messages, without waiting for WhatsApp's loadEarlierMsgs loop.
- await progress("Menyimpan pesan yang sudah tersedia");
+ await progress("Menyimpan pesan yang sudah tersedia","recent",{completedChats:0,totalChats:entries.length});
  for(const e of entries){
   if(!ready||!paired)throw Error("Connection lost during history sync");
   try{const rows=await deadline(e.c.fetchMessages({}),25000,"Cached history");await uploadRows(e,rows);e.cachedCount=rows.length;threads++}
   catch(err){if(expired(err))throw err;e.failure=true;failed++;console.error("Cached history:",err.message)}
+  checked++;if(checked%5===0||checked===entries.length||Date.now()-lastProgress>10000)await progress("Menyimpan pesan yang sudah tersedia","recent",{completedChats:checked,failedChats:failed});
  }
  console.log("History recent pass: "+threads+" chats, "+processed+" messages");
  // Expand in round-robin batches: one very long chat cannot prevent the other chats from appearing.
- await progress("Melengkapi riwayat lama");
+ await progress("Melengkapi riwayat lama","history",{completedChats:0,totalChats:entries.length,failedChats:failed});
  for(let round=0;entries.some(e=>!e.done);round++){
   for(const e of entries){
    if(e.done)continue;if(!ready||!paired)throw Error("Connection lost during history sync");
    try{const limit=round===0?Math.max(50,e.cachedCount+20):e.limit;const before=e.seen.size;const rows=await deadline(e.c.fetchMessages({limit}),50000,"Older history");await uploadRows(e,rows);if(rows.length<limit||e.seen.size===before){e.done=true;e.seen.clear()}else e.limit=Math.ceil(limit*2);if(e.failure){e.failure=false;failed--;threads++}}
    catch(err){if(expired(err))throw err;e.done=true;e.seen.clear();if(!e.failure){e.failure=true;failed++}console.error("Older history partial:",err.message)}
+   if(Date.now()-lastProgress>10000)await progress("Melengkapi riwayat · tahap "+(round+1),"history",{completedChats:entries.filter(e=>e.done).length,failedChats:failed});
   }
-  await progress("Melengkapi riwayat · tahap "+(round+1));
+  await progress("Melengkapi riwayat · tahap "+(round+1),"history",{completedChats:entries.filter(e=>e.done).length,failedChats:failed});
  }
  await api({action:"sync_finish",id:request.id,threads,processed,failed});
  console.log("History sync completed: "+entries.length+" direct chats, "+processed+" messages, "+failed+" failed/partial");
@@ -181,7 +217,7 @@ async function syncHistory(request){
 }
 client.on("qr",async value=>{try{qr=await QRCode.toDataURL(value,{width:260,margin:3});status="qr";await heartbeat()}catch(e){console.error("QR:",e.message)}});
 let initialSyncNeeded=true;
-client.on("ready",async()=>{ready=true;status="ready";qr="";account=client.info?.wid?.user||"";initialSyncNeeded=true;await heartbeat();console.log("WhatsApp ready; Bridge v6");});
+client.on("ready",async()=>{ready=true;status="ready";qr="";account=client.info?.wid?.user||"";initialSyncNeeded=true;await heartbeat();console.log("WhatsApp ready; Bridge v7");});
 client.on("auth_failure",async()=>{ready=false;status="auth_failure";qr="";await heartbeat();process.exit(1)});
 client.on("disconnected",async()=>{ready=false;status="disconnected";qr="";await heartbeat();process.exit(1)});
 const queue=new Map();
@@ -189,9 +225,9 @@ async function respond(message){
  if(!ready||!paired||message.fromMe)return;
  const payload=messageData(message);if(!payload)return;
  const match=await identity(message.from);if(!match){noteEvent("filtered");return;}
- const merchant=merchantMatch(match);let name=match.id;try{name=(await deadline(message.getContact(),3000,"Contact name")).pushname||match.id}catch{}
+ const merchant=merchantMatch(match);let name=match.id;try{const contact=await deadline(message.getContact(),3000,"Contact name");name=contact.name||contact.pushname||contact.shortName||match.id}catch{}
  const result=await ingest({action:"incoming",chatId:match.id,aliases:match.aliases,name,merchant,...payload});
- if(!result.duplicate)noteEvent("received");
+ if(!result.duplicate){noteEvent("received");queueProfile(message.from,match)}
  if(message.hasMedia)void saveInboxMedia(message,result.chat?.id||match.id,payload.id);
  const id=result.chat?.id||match.id;
  if(!merchant||result.duplicate||!AI_API_KEY||result.mode==="off"||message.type!=="chat")return;
@@ -213,7 +249,7 @@ client.on("message",message=>{
 client.on("message_create",message=>{if(!message.fromMe||!ready||!paired)return;
  (async()=>{const payload=messageData(message);if(!payload)return;const match=await identity(message.to);if(!match){noteEvent("filtered");return;}
  const merchant=merchantMatch(match);let name=match.id;try{name=(await deadline(message.getChat(),3000,"Chat name")).name||match.id}catch{}
- const result=await ingest({action:"outgoing",chatId:match.id,aliases:match.aliases,name,merchant,...payload});if(!result.duplicate)noteEvent("outgoing");if(message.hasMedia)void saveInboxMedia(message,result.chat?.id||match.id,payload.id);
+ const result=await ingest({action:"outgoing",chatId:match.id,aliases:match.aliases,name,merchant,...payload});if(!result.duplicate){noteEvent("outgoing");queueProfile(message.to,match)}if(message.hasMedia)void saveInboxMedia(message,result.chat?.id||match.id,payload.id);
  })().catch(e=>console.error("Outgoing sync:",e.message));
 });
 async function poll(){if(!ready||!paired||working)return;working=true;try{
@@ -222,6 +258,7 @@ async function poll(){if(!ready||!paired||working)return;working=true;try{
  const nextAll=typeof workspace.inboxAllDirect==="boolean"?workspace.inboxAllDirect:ALLOW_ALL_DIRECT==="true";
  if(nextAll!==inboxAllDirect||next.size!==allowed.size||[...next].some(n=>!allowed.has(n))){allowed=next;inboxAllDirect=nextAll;identityCache.clear();initialSyncNeeded=true;void mapMerchantAliases();console.log("Inbox scope: "+(inboxAllDirect?"all direct":"approved")+"; merchant AI scope: "+allowed.size);}
  if(historyMedia.size&&!mediaPumping)void pumpHistoryMedia();
+ if(profileQueue.size&&!profilePumping)void pumpProfiles();
  for(const item of workspace.outbox||[]){
  const claim=await api({action:"claim",id:item.id});if(!claim.claimed)continue;let sent=false,waId="";
  try{const match=await identity(item.chatId);if(!match)throw Error("Nomor di luar izin bridge");
